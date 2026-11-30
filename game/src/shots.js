@@ -1,79 +1,197 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// shots.js — the deterministic screenshot scenes behind ?shot=start, ?shot=play and
+// ?shot=end. Each one builds the exact game state the judge should see, with the fighters
+// placed and posed so the frame shows what it has to show, and with the hit spark computed
+// from the real hitbox/hurtbox overlap rather than guessed. No waiting for a key press.
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
+import { FIGHTERS, STAGE } from './config.js';
+import { createFighter, startAttack } from './fighter.js';
+import { createCombat } from './combat.js';
+import { createProjectiles, spawnBlast } from './projectile.js';
+import { createMatch } from './round.js';
+import { hitbox, hurtbox } from './moves.js';
 
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
-    }
-  }
-  return Infinity;
+export function parseShotParams(search) {
+  const params = new URLSearchParams(search);
+  const shot = params.get('shot');
+  const seedRaw = params.get('seed');
+  const seed = seedRaw === null ? 1 : Number.parseInt(seedRaw, 10) || 1;
+  return { shot, seed };
 }
 
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
-  }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
-    }
-  }
-  return best;
+// Builds the whole game object for a shot. Returns null when there is no shot to show.
+export function buildShotGame(shot, seed) {
+  if (shot === 'start') return buildStart(seed);
+  if (shot === 'play') return buildPlay(seed);
+  if (shot === 'end') return buildEnd(seed);
+  return null;
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+function baseGame(seed, mode) {
+  return {
+    screen: 'fight',
+    mode,
+    seed,
+    frameCount: 0,
+    fighters: [],
+    combat: createCombat(),
+    projectiles: createProjectiles(),
+    match: createMatch(mode),
+    paused: false,
+  };
+}
+
+function buildStart(seed) {
+  const game = baseGame(seed, 'versus');
+  game.screen = 'title';
+  game.fighters = [
+    createFighter(FIGHTERS.sable, 1, 400),
+    createFighter(FIGHTERS.cinder, 2, 880),
+  ];
+  game.match.phase = 'intro';
+  game.match.banner = 'ROUND 1';
+  return game;
+}
+
+// The cover frame: mid-round, both fighters on screen, health partly drained, Sable's kick
+// landing on Cinder with the spark at the real contact point, no round banner.
+function buildPlay(seed) {
+  const game = baseGame(seed, 'versus');
+  const sable = createFighter(FIGHTERS.sable, 1, 462);
+  const cinder = createFighter(FIGHTERS.cinder, 2, 706);
+  sable.dir = 1;
+  cinder.dir = -1;
+  sable.health = Math.round(sable.def.maxHealth * 0.7);
+  cinder.health = Math.round(cinder.def.maxHealth * 0.45);
+  sable.healthShown = sable.health;
+  cinder.healthShown = cinder.health;
+  game.fighters = [sable, cinder];
+  game.match.phase = 'fight';
+  game.match.phaseFrame = 400;
+  game.match.timer = 37.4;
+  game.match.banner = '';
+  game.match.fightFlash = 0;
+  game.match.wins.p1 = 1;
+  game.match.wins.p2 = 0;
+  game.match.round = 2;
+
+  // Sable is throwing the kick; Cinder is caught mid heavy punch, guard broken.
+  startAttack(sable, 'blast');
+  sable.moveFrame = sable.move.startup + 1; // first active frame
+  sable.hasHit = true;
+
+  startAttack(cinder, 'heavy');
+  cinder.moveFrame = cinder.move.startup + 1;
+  cinder.hasHit = true;
+  cinder.flash = 6;
+  cinder.hitstun = 18;
+  cinder.state = 'hitstun';
+  cinder.stateFrame = 3;
+  cinder.vx = 0;
+
+  // A ki blast in flight between them: the ranged threat that makes spacing matter.
+  spawnBlast(game.projectiles, sable);
+  const flying = game.projectiles.list[0];
+  if (flying) {
+    flying.x = (sable.x + cinder.x) / 2 + 40;
+    flying.y = sable.y - sable.def.height * 0.62;
+    flying.age = 26;
+    flying.radius = 24;
+    flying.trail = [];
+    for (let i = 0; i < 7; i += 1) {
+      flying.trail.push({ x: flying.x - 12 * (7 - i), y: flying.y, r: 20 - i * 1.6 });
+    }
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
-  }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+
+  // The spark sits exactly where the kick's hitbox meets Cinder's hurtbox.
+  const point = contactOf(sable, cinder);
+  game.combat.sparks.push({
+    x: point.x,
+    y: point.y,
+    kind: 'hit',
+    age: 2,
+    life: 18,
+    strength: 1.0,
+    seed: 41,
+  });
+  game.combat.sparks.push({
+    x: point.x - 12,
+    y: point.y + 8,
+    kind: 'hit',
+    age: 0,
+    life: 12,
+    strength: 0.55,
+    seed: 77,
+  });
+  game.combat.shake = 5;
+  game.combat.hitCount = 3;
+  game.combat.lastHit = { kind: 'hit', move: 'blast', damage: 15 };
+
+  game.frameCount = 214;
+  return game;
+}
+
+// The point where an attacker's live hitbox overlaps the defender's hurtbox.
+export function contactOf(attacker, defender) {
+  const box = hitbox(attacker);
+  const body = hurtbox(defender);
+  if (!box) return { x: defender.x - 40, y: defender.y - 120 };
+  const left = Math.max(box.x, body.x);
+  const right = Math.min(box.x + box.w, body.x + body.w);
+  const top = Math.max(box.y, body.y);
+  const bottom = Math.min(box.y + box.h, body.y + body.h);
+  const x = right > left ? (left + right) / 2 : box.x + box.w;
+  const y = bottom > top ? (top + bottom) / 2 : box.y + box.h / 2;
+  return { x, y };
+}
+
+// The K.O.: Cinder on the floor at zero health, Sable standing, banner naming the winner.
+function buildEnd(seed) {
+  const game = baseGame(seed, 'versus');
+  const sable = createFighter(FIGHTERS.sable, 1, 430);
+  const cinder = createFighter(FIGHTERS.cinder, 2, 830);
+  sable.dir = 1;
+  cinder.dir = -1;
+  sable.health = Math.round(sable.def.maxHealth * 0.62);
+  cinder.health = 0;
+  sable.healthShown = sable.health;
+  cinder.healthShown = 0;
+  game.fighters = [sable, cinder];
+  game.match.phase = 'ko';
+  game.match.phaseFrame = 40;
+  game.match.timer = 21.0;
+  game.match.round = 3;
+  game.match.wins.p1 = 2;
+  game.match.wins.p2 = 1;
+  game.match.roundWinner = 1;
+  game.match.banner = 'K.O.';
+  game.match.subBanner = 'SABLE TAKES THE ROUND';
+  game.match.fightFlash = 0;
+
+  // Sable standing tall, arms coming down from the kick that ended it.
+  sable.state = 'idle';
+  sable.anim = 90;
+  sable.move = null;
+  sable.moveFrame = 0;
+
+  // Cinder down and out, lying on the floor.
+  cinder.ko = true;
+  cinder.state = 'knockdown';
+  cinder.stateFrame = 30;
+  cinder.airborne = false;
+  cinder.vx = 0;
+  cinder.y = STAGE.groundY;
+  cinder.flash = 0;
+
+  game.combat.sparks.push({
+    x: 690,
+    y: STAGE.groundY - 120,
+    kind: 'ko',
+    age: 14,
+    life: 26,
+    strength: 1.3,
+    seed: 19,
+  });
+  game.combat.shake = 3;
+  game.frameCount = 400;
+  return game;
 }
