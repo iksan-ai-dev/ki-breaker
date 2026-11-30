@@ -1,95 +1,149 @@
-// projectile.js — the ki blast: a ball of energy a fighter throws that travels forward,
-// grows as it flies and bursts on the opponent. It is the ranged move that makes spacing
-// matter: you can punish a whiffed blast, or block it and lose ground.
+// projectile.js — ki blast projectiles for the two-player fighter.
+// Blasts are plain objects in a flat list; each frame they travel, grow, and
+// test against the opponent's hurtbox. No classes, no allocation tricks.
 
-import { SCREEN, RULES } from './config.js';
+import { SCREEN } from './config.js';
 
-const SPEED = 8.6;
-const RADIUS_START = 12;
-const RADIUS_END = 30;
-const LIFE = 78;
-const DAMAGE = 9;
-const CHIP = 3;
-const HITSTUN = 18;
-const BLOCKSTUN = 12;
-const KNOCKBACK = 5.2;
+export const SPEED = 8.6;
+export const RADIUS_START = 12;
+export const RADIUS_END = 30;
+export const LIFE = 78;
+export const DAMAGE = 9;
+export const CHIP = 3;
+export const HITSTUN = 18;
+export const BLOCKSTUN = 12;
+export const KNOCKBACK = 5.2;
+
+const TRAIL_MAX = 7;
+
+// Chest height and muzzle offset, with fallbacks if a fighter def is thin.
+function chestY(fighter) {
+  const h = fighter.height ?? 96;
+  return fighter.y - h * 0.62;
+}
+
+function muzzleOffset(fighter) {
+  const half = fighter.halfWidth ?? 26;
+  return half + 10;
+}
 
 export function createProjectiles() {
   return { list: [], nextId: 1 };
 }
 
-// Spawns a blast from `fighter`, aimed along its facing direction at chest height.
+// Fire one blast from the fighter's front hand, travelling the way it faces.
 export function spawnBlast(projectiles, fighter) {
-  const dir = fighter.dir;
-  projectiles.list.push({
+  const dir = (fighter.facing ?? 1) >= 0 ? 1 : -1;
+  const blast = {
     id: projectiles.nextId++,
     owner: fighter.player,
-    x: fighter.x + dir * (fighter.def.width * 0.55),
-    y: fighter.y - fighter.def.height * 0.62,
+    x: fighter.x + dir * muzzleOffset(fighter),
+    y: chestY(fighter),
     vx: dir * SPEED,
     dir,
     age: 0,
     life: LIFE,
     radius: RADIUS_START,
-    hue: fighter.def.colors.accent,
+    hue: fighter.def?.colors?.accent ?? 190,
     dead: false,
     trail: [],
-  });
+  };
+  projectiles.list.push(blast);
+  return blast;
 }
 
-// Advances every blast, retires the old ones, and returns the blasts still flying.
+// Advance every blast one frame and resolve collisions against the fighters.
 export function stepProjectiles(projectiles, fighters, combat) {
-  const alive = [];
-  for (const b of projectiles.list) {
-    b.age += 1;
-    b.x += b.vx;
-    b.radius = RADIUS_START + (RADIUS_END - RADIUS_START) * (b.age / b.life);
-    b.trail.push({ x: b.x, y: b.y, r: b.radius });
-    if (b.trail.length > 7) b.trail.shift();
+  const survivors = [];
 
-    if (b.age > b.life || b.x < -80 || b.x > SCREEN.width + 80) continue;
+  for (const blast of projectiles.list) {
+    if (blast.dead) continue;
 
-    // Hit the opponent when the ball's circle overlaps their hurtbox.
-    for (const f of fighters) {
-      if (f.player === b.owner || f.ko) continue;
-      const halfW = f.def.width * 0.5;
-      const top = f.y - f.def.height;
-      const bottom = f.y;
-      const nearX = b.x > f.x - halfW - b.radius && b.x < f.x + halfW + b.radius;
-      const nearY = b.y > top - b.radius && b.y < bottom + b.radius;
-      if (!nearX || !nearY) continue;
+    blast.age += 1;
+    blast.x += blast.vx;
+    blast.radius =
+      RADIUS_START + (RADIUS_END - RADIUS_START) * Math.min(1, blast.age / blast.life);
 
-      const blocking = f.state === 'block' && Math.sign(b.vx) === f.dir * -1;
-      const damage = blocking ? CHIP : DAMAGE;
-      f.health = Math.max(0, f.health - damage);
-      f.flash = 6;
+    blast.trail.push({ x: blast.x, y: blast.y, r: blast.radius });
+    if (blast.trail.length > TRAIL_MAX) blast.trail.shift();
+
+    // Retire on lifetime or once fully past the screen edges.
+    const offScreen =
+      blast.x + blast.radius < 0 || blast.x - blast.radius > SCREEN.width;
+    if (blast.age > blast.life || offScreen) {
+      blast.dead = true;
+      continue;
+    }
+
+    for (const fighter of fighters) {
+      if (!fighter || fighter.player === blast.owner) continue;
+      if (fighter.dead || fighter.hp <= 0) continue;
+
+      const half = fighter.halfWidth ?? 26;
+      const h = fighter.height ?? 96;
+      const top = fighter.y - h;
+      const bottom = fighter.y;
+
+      // Circle vs axis-aligned hurtbox: closest point on the box to the blast.
+      const nearestX = Math.max(fighter.x - half, Math.min(blast.x, fighter.x + half));
+      const nearestY = Math.max(top, Math.min(blast.y, bottom));
+      const dx = blast.x - nearestX;
+      const dy = blast.y - nearestY;
+      if (dx * dx + dy * dy > blast.radius * blast.radius) continue;
+
+      // Blocking only counts when the guard faces the incoming blast.
+      const towardBlast = blast.x >= fighter.x ? 1 : -1;
+      const blocking = !!fighter.blocking && (fighter.facing ?? 1) === towardBlast;
+
       if (blocking) {
-        f.stateFrame = 0;
-        f.blockstun = BLOCKSTUN;
+        fighter.hp = Math.max(0, (fighter.hp ?? 0) - CHIP);
+        fighter.flash = Math.max(fighter.flash ?? 0, 4);
+        fighter.blockstun = BLOCKSTUN;
+        fighter.vx = (fighter.vx ?? 0) + blast.dir * KNOCKBACK * 0.45;
         combat.sparks.push({
-          x: b.x, y: b.y, kind: 'block', age: 0, life: 18, strength: 1.5, seed: b.id * 7,
+          kind: 'block',
+          x: blast.x,
+          y: blast.y,
+          hue: 205,
+          life: 12,
+          radius: blast.radius * 0.8,
         });
       } else {
-        f.hitstun = HITSTUN;
-        f.vx = Math.sign(b.vx) * KNOCKBACK;
+        fighter.hp = Math.max(0, (fighter.hp ?? 0) - DAMAGE);
+        fighter.flash = Math.max(fighter.flash ?? 0, 6);
+        fighter.hitstun = HITSTUN;
+        fighter.blockstun = 0;
+        fighter.vx = (fighter.vx ?? 0) + blast.dir * KNOCKBACK;
         combat.sparks.push({
-          x: b.x, y: b.y, kind: 'hit', age: 0, life: 22, strength: 2.0, seed: b.id * 11,
+          kind: 'hit',
+          x: blast.x,
+          y: blast.y,
+          hue: blast.hue,
+          life: 16,
+          radius: blast.radius,
         });
-        combat.shake = Math.max(combat.shake, 5);
-        combat.hitstop = Math.max(combat.hitstop, 4);
+        combat.shake = Math.max(combat.shake ?? 0, 7);
+        combat.hitstop = Math.max(combat.hitstop ?? 0, 5);
+        combat.lastHit = {
+          attacker: blast.owner,
+          defender: fighter.player,
+          damage: DAMAGE,
+          x: blast.x,
+          y: blast.y,
+        };
       }
-      combat.lastHit = { kind: blocking ? 'block' : 'hit', move: 'blast', damage };
-      b.dead = true;
+
+      blast.dead = true;
       break;
     }
-    if (!b.dead) alive.push(b);
+
+    if (!blast.dead) survivors.push(blast);
   }
-  projectiles.list = alive;
-  return alive;
+
+  projectiles.list = survivors;
+  return survivors;
 }
 
 export function clearProjectiles(projectiles) {
-  projectiles.list = [];
+  projectiles.list.length = 0;
 }
-
-export const BLAST_RULES = { SPEED, DAMAGE, CHIP, LIFE, RADIUS_START, RADIUS_END, RULES };

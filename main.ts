@@ -1,60 +1,66 @@
-// Ki Breaker — hand-in program (Node 22, standard library only).
-//
-// The game itself is the static tree under game/: an index.html plus ES modules, no build
-// step, no library, no network. This program's only job is to publish that tree and the
-// screenshots beside it into the output directory, then write dossier.json — the summary the
-// judge reads — using the kit's vendored buildDossier.
-//
-//   node main.ts                          writes /output (the grader's mount)
-//   MAKEFUN_OUTPUT_DIR=out node main.ts   writes ./out instead, for a local check
+// main.ts — hand-in entry point for the make.fun game submission.
+// Runs under Node 22 with type stripping: `node main.ts`. No build step, no deps.
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
 
-const repoRoot = fileURLToPath(new URL('.', import.meta.url));
+import { buildDossier, DossierError } from './vendor/makefun-game.ts';
+import type { DossierCaps } from './vendor/makefun-game.ts';
+
+// Where the packaged entry lands. The harness sets MAKEFUN_OUTPUT_DIR; locally
+// we fall back to /output so the same command works either way.
 const outputRoot = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// The scorer's caps, copied from the kit so a local run refuses exactly what the grader would.
+// Limits the platform enforces on a submission. The dossier builder validates
+// everything we publish against exactly this shape.
 const CAPS: DossierCaps = {
   text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
+  screenshots: {
+    max: 4,
+    max_bytes: 262144,
+  },
   game_max_files: 993,
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
 };
 
-// Copies game/ and screenshots/ beside this file into the output directory. The game tree is
-// required; screenshots/ is created even when empty so buildDossier reports the real problem
-// rather than a missing directory.
+// Directory holding this script, so relative copies work no matter what the
+// current working directory is when the harness invokes us.
+const here = fileURLToPath(new URL('.', import.meta.url));
+
+// Stage the playable build: game/ is required, screenshots/ is optional.
 function publish(): void {
   mkdirSync(outputRoot, { recursive: true });
 
-  const gameSource = join(repoRoot, 'game');
-  if (!existsSync(gameSource)) {
-    throw new Error(`no game/ directory beside main.ts at ${repoRoot}`);
+  const gameSrc = join(here, 'game');
+  if (!existsSync(gameSrc)) {
+    throw new Error(`publish: required game directory is missing at ${gameSrc}`);
   }
-  cpSync(gameSource, join(outputRoot, 'game'), { recursive: true });
+  cpSync(gameSrc, join(outputRoot, 'game'), { recursive: true });
 
-  const shotsTarget = join(outputRoot, 'screenshots');
-  mkdirSync(shotsTarget, { recursive: true });
-  const shotsSource = join(repoRoot, 'screenshots');
-  if (existsSync(shotsSource)) {
-    cpSync(shotsSource, shotsTarget, { recursive: true });
+  const shotsSrc = join(here, 'screenshots');
+  const shotsDst = join(outputRoot, 'screenshots');
+  mkdirSync(shotsDst, { recursive: true });
+  if (existsSync(shotsSrc)) {
+    cpSync(shotsSrc, shotsDst, { recursive: true });
   }
 }
 
-// Writes dossier.json from what was just published. buildDossier throws DossierError with the
-// first rule the entry breaks; print it and fail the run rather than shipping a stale file.
+// Ask the vendor helper to walk what we just published and emit the manifest
+// the platform reads. Validation failures are expected user errors, so they get
+// a readable line and a non-zero exit instead of a stack trace.
 function writeDossier(): void {
-  const target = join(outputRoot, 'dossier.json');
   try {
-    writeFileSync(target, buildDossier(outputRoot, CAPS));
+    const dossier = buildDossier(outputRoot, CAPS);
+    writeFileSync(join(outputRoot, 'dossier.json'), dossier);
   } catch (err) {
-    if (!(err instanceof DossierError)) throw err;
-    console.error(`main.ts: buildDossier refused this entry: ${err.message}`);
-    process.exitCode = 1;
+    if (err instanceof DossierError) {
+      console.error(`dossier rejected: ${err.message}`);
+      process.exitCode = 1;
+      return;
+    }
+    throw err;
   }
 }
 
